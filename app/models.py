@@ -107,3 +107,36 @@ class WinnerRecord(BaseModel):
     file_count: int
     published_at: datetime
     download_url: str
+
+
+# -- staging deployment -------------------------------------------------
+
+
+class StagingFileView(BaseModel):
+    """Digest of one flat file in the current staging directory."""
+
+    name: str
+    sha256: str
+    size: int
+
+
+class StagingView(BaseModel):
+    """The local staging directory: the package job it is based on + files.
+
+    ``job_id`` is the published job whose ZIP initialized (or last upgraded)
+    the directory.  Hotfixes change the file summary but not the base job id.
+    """
+
+    job_id: str
+    files: list[StagingFileView]
+    file_count: int
+    updated_at: datetime
+
+
+class StagingInitRequest(BaseModel):
+    job_id: str = Field(min_length=1, description="A job with a published ZIP")
+
+
+class StagingUpgradeRequest(BaseModel):
+    old_job_id: str = Field(min_length=1, description="Job the staging dir is based on")
+    new_job_id: str = Field(min_length=1, description="Job whose ZIP becomes the new base")

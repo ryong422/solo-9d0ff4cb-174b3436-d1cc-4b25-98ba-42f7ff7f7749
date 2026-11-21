@@ -34,6 +34,12 @@ CI_PACKAGER_DATA_DIR=./data uvicorn app.main:app --port 8000
 | GET | `/jobs/{id}/winner` | winner record for one job |
 | GET | `/winners` | winner records for every published job |
 | GET | `/healthz` | liveness + counters |
+| GET | `/staging` | current staging directory: base job id + file digests |
+| POST | `/staging/init` | initialize staging from a published ZIP (`job_id`) |
+| POST | `/staging/upgrade` | apply the delta between `old_job_id` and `new_job_id` |
+| PUT | `/staging/files/{name}` | save one hotfix file (multipart field `file`) |
+| POST | `/staging/hotfix` | save one hotfix file, name taken from the upload |
+| GET | `/staging/files/{name}` | read one file from the current staging version |
 
 ### Options (multipart form fields on `POST /jobs`)
 
@@ -59,6 +65,9 @@ Limits (env): `CI_PACKAGER_MAX_FILES` (20), `CI_PACKAGER_MAX_FILE_BYTES`
 * Both rounds failing (or the runtime cap) makes the job `failed`.
 * A restart marks in-flight jobs `interrupted`; published artifacts and winner
   records stay downloadable.
+* The staging directory (base job, version, hotfixes) is persisted in SQLite
+  plus versioned directories under the data volume; restarts keep the last
+  committed version.
 
 ### Race demo through `/docs`
 
@@ -71,15 +80,60 @@ Limits (env): `CI_PACKAGER_MAX_FILES` (20), `CI_PACKAGER_MAX_FILE_BYTES`
    `first_wait_seconds=1`, `retry_fail=true`: round 2 fails, round 1 publishes.
 5. For total failure, `first_fail=true&retry_fail=true`.
 
+## Staging hotfix upgrade
+
+The duty engineer keeps a local staging directory that is initialized from a
+published ZIP and can be hotfixed while the next package is being prepared.
+
+* `POST /staging/init` with `{"job_id": "<published job>"}` extracts the ZIP.
+  Only **flat files** are materialized: entries with `/`, directory markers
+  and the packaging `manifest.json` are skipped. Re-submitting the same job is
+  a no-op and never discards hotfixes. A different job on an initialized
+  directory returns `409`.
+* `PUT /staging/files/{name}` (or `POST /staging/hotfix` with a filename)
+  saves one hotfix file. This works at any time, including while an upgrade is
+  being prepared.
+* `POST /staging/upgrade` with `{"old_job_id": ..., "new_job_id": ...}` applies
+  **only the delta between the two package jobs**:
+  * added files are created,
+  * changed files are replaced,
+  * files missing from the new package are deleted,
+  * everything else (including hotfix files the delta does not mention) is
+    kept unchanged.
+  The old job must still be the current staging job; the new job must have a
+  published artifact.
+* A planned addition whose name already exists in staging, or a planned
+  replacement/deletion whose staging content does not match the old package,
+  is a conflict. The response is `409` with `files` (and `conflicts`) listing
+  **every** offending name; the upgrade applies nothing at all.
+* Re-submitting an upgrade whose `new_job_id` is already current is
+  idempotent: it returns the current state (`200`) and changes nothing.
+* The merge is written to a new version directory and committed with an
+  atomic rename plus a SQLite state switch. A write failure leaves both the
+  old deployment and every saved hotfix intact. After a successful switch a
+  restart keeps using the new version (`GET /staging` reports the new job id
+  and file digests).
+
+Example flow through `/docs`:
+
+1. Publish job **A**, then job **B** (`POST /jobs` and wait for `succeeded`).
+2. `POST /staging/init` `{"job_id": "<A>"}`.
+3. `PUT /staging/files/keep.txt` with a hotfixed body.
+4. `POST /staging/upgrade` `{"old_job_id": "<A>", "new_job_id": "<B>"}`.
+5. `GET /staging` shows job **B** and the merged digests; the hotfix is still
+   present unless B replaced/deleted that exact file.
+
 ## Layout
 
 ```
 app/executor.py      Python ZIP executor (separate process per round)
 app/orchestrator.py  submission, first-wait deadline, retry race, publication
-app/storage.py       SQLite (WAL, FULL sync) jobs/attempts/artifacts
+app/storage.py       SQLite (WAL, FULL sync) jobs/attempts/artifacts/staging
+app/staging.py       staging tree: init from ZIP, hotfixes, delta upgrade
 app/main.py          FastAPI routes and lifespan/restart reconciliation
-tests/               API, race, restart and executor tests
-scripts/probe.py     optional manual E2E probe
+tests/               API, race, restart, executor and staging tests
+scripts/e2e.sh       packaging/race/restart E2E against a real server
+scripts/staging_e2e.sh  staging init/hotfix/upgrade/conflict/restart E2E
 ```
 
 ## Tests
@@ -87,4 +141,7 @@ scripts/probe.py     optional manual E2E probe
 ```bash
 pip install -r requirements.txt pytest httpx
 python -m pytest
+# optional, real uvicorn process:
+./scripts/e2e.sh
+./scripts/staging_e2e.sh
 ```

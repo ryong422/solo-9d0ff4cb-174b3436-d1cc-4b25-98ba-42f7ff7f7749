@@ -60,6 +60,13 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 
 CREATE INDEX IF NOT EXISTS jobs_created_idx ON jobs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS staging_state (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    job_id     TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -387,6 +394,72 @@ class Storage:
                 )
                 self._conn.execute("COMMIT")
                 return len(pending)
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    # -- staging ------------------------------------------------------
+    def get_staging_state(self) -> Optional[sqlite3.Row]:
+        with self._lock:
+            return self._row("SELECT * FROM staging_state WHERE id = 1")
+
+    def init_staging(self, job_id: str, version_id: str) -> bool:
+        """Create the initial staging state, but only if none exists."""
+        now = iso(utcnow())
+        with self._lock:
+            self._begin()
+            try:
+                if self._row("SELECT 1 FROM staging_state WHERE id = 1"):
+                    self._conn.execute("ROLLBACK")
+                    return False
+                self._conn.execute(
+                    "INSERT INTO staging_state (id, job_id, version_id, updated_at)"
+                    " VALUES (1, ?, ?, ?)",
+                    (job_id, version_id, now),
+                )
+                self._conn.execute("COMMIT")
+                return True
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def switch_staging(
+        self, old_job_id: str, new_job_id: str, version_id: str
+    ) -> bool:
+        """Point staging at a new version iff ``old_job_id`` is still current."""
+        now = iso(utcnow())
+        with self._lock:
+            self._begin()
+            try:
+                row = self._row("SELECT job_id FROM staging_state WHERE id = 1")
+                if row is None or row["job_id"] != old_job_id:
+                    self._conn.execute("ROLLBACK")
+                    return False
+                self._conn.execute(
+                    "UPDATE staging_state SET job_id = ?, version_id = ?,"
+                    " updated_at = ? WHERE id = 1 AND job_id = ?",
+                    (new_job_id, version_id, now, old_job_id),
+                )
+                self._conn.execute("COMMIT")
+                return True
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def touch_staging(self, job_id: str, version_id: str) -> bool:
+        """Refresh ``updated_at`` for the current staging version."""
+        now = iso(utcnow())
+        with self._lock:
+            self._begin()
+            try:
+                cur = self._conn.execute(
+                    "UPDATE staging_state SET updated_at = ?"
+                    " WHERE id = 1 AND job_id = ? AND version_id = ?",
+                    (now, job_id, version_id),
+                )
+                changed = cur.rowcount == 1
+                self._conn.execute("COMMIT")
+                return changed
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise

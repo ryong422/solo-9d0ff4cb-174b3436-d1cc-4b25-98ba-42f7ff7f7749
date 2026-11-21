@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import Annotated, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.openapi.docs import get_swagger_ui_html
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from . import __version__
 from .config import Settings
@@ -25,9 +26,17 @@ from .models import (
     JobList,
     JobOptions,
     JobView,
+    StagingInitRequest,
+    StagingUpgradeRequest,
+    StagingView,
     WinnerRecord,
 )
 from .orchestrator import Orchestrator, SubmissionError
+from .staging import (
+    StagingConflict,
+    StagingError,
+    StagingManager,
+)
 from .storage import Storage
 
 log = logging.getLogger("ci_packager")
@@ -48,6 +57,15 @@ Submit a handful of files and let a Python executor build a verified ZIP.
 
 Use `first_delay_seconds`, `retry_delay_seconds`, `first_fail` and
 `retry_fail` to stage the race in `/docs`.
+
+## Staging hotfix upgrade
+
+`/staging/init` extracts a published ZIP (flat files only, `manifest.json` is
+skipped) into the local staging directory.  While an upgrade from
+`old_job_id` to `new_job_id` is being prepared, `/staging/hotfix` saves single
+hotfix files.  `/staging/upgrade` applies only the additions, replacements and
+deletions between the two packages; a conflict names every offending file and
+nothing changes.  Unrelated hotfixes survive the switch.
 """
 
 
@@ -60,6 +78,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     settings.ensure_dirs()
     storage = Storage(settings.db_path)
     orchestrator = Orchestrator(settings, storage)
+    staging = StagingManager(settings, storage)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -71,10 +90,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         removed = orchestrator.prune_orphan_zips()
         if removed:
             log.info("removed %s orphan round ZIP(s)", removed)
+        pruned = staging.prune_orphans()
+        if pruned:
+            log.info("removed %s unused staging version(s)", pruned)
         orchestrator.start()
         app.state.settings = settings
         app.state.storage = storage
         app.state.orchestrator = orchestrator
+        app.state.staging = staging
         try:
             yield
         finally:
@@ -92,6 +115,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.settings = settings
     app.state.storage = storage
     app.state.orchestrator = orchestrator
+    app.state.staging = staging
 
     static_dir = STATIC_DIR
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -254,6 +278,119 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="no published artifact")
         return _winner(row)
 
+    # -- staging -------------------------------------------------------
+    @app.get(
+        "/staging",
+        response_model=StagingView,
+        tags=["staging"],
+        summary="Current local staging directory (job id + file digests)",
+    )
+    def get_staging() -> StagingView:
+        view = staging.get()
+        if view is None:
+            raise HTTPException(
+                status_code=404,
+                detail="staging directory is not initialized; call POST /staging/init",
+            )
+        return view
+
+    @app.post(
+        "/staging/init",
+        response_model=StagingView,
+        status_code=201,
+        tags=["staging"],
+        summary="Initialize the staging directory from a published ZIP",
+    )
+    def init_staging(body: StagingInitRequest) -> StagingView:
+        return staging.initialize(body.job_id)
+
+    @app.post(
+        "/staging/upgrade",
+        response_model=StagingView,
+        tags=["staging"],
+        summary="Apply file additions/replacements/deletions between two jobs",
+    )
+    def upgrade_staging(body: StagingUpgradeRequest) -> StagingView:
+        # A re-submitted upgrade whose target is already current is idempotent
+        # and simply reports the current state.
+        return staging.upgrade(body.old_job_id, body.new_job_id)
+
+    @app.put(
+        "/staging/files/{name}",
+        response_model=StagingView,
+        tags=["staging"],
+        summary="Save one hotfix file while an upgrade is prepared",
+    )
+    @app.post(
+        "/staging/files/{name}",
+        response_model=StagingView,
+        tags=["staging"],
+        summary="Save one hotfix file (POST alias of PUT)",
+    )
+    async def save_staging_file(
+        name: str,
+        file: Annotated[UploadFile, File(description="Hotfix file content")],
+    ) -> StagingView:
+        data = await _read_limited(
+            file,
+            settings.max_file_bytes,
+            settings.max_file_bytes,
+            settings.max_file_bytes,
+        )
+        # The URL is authoritative; the multipart name is ignored so that a
+        # hotfix can be uploaded with any client-side filename.
+        return await run_in_threadpool(staging.save_hotfix, name, data)
+
+    @app.post(
+        "/staging/hotfix",
+        response_model=StagingView,
+        tags=["staging"],
+        summary="Save one hotfix file (name taken from the upload)",
+    )
+    async def save_staging_hotfix(
+        file: Annotated[UploadFile, File(description="Hotfix file content")],
+    ) -> StagingView:
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="hotfix file needs a name")
+        data = await _read_limited(
+            file,
+            settings.max_file_bytes,
+            settings.max_file_bytes,
+            settings.max_file_bytes,
+        )
+        return await run_in_threadpool(staging.save_hotfix, file.filename, data)
+
+    @app.get(
+        "/staging/files/{name}",
+        tags=["staging"],
+        summary="Read one file from the current staging directory",
+        response_class=Response,
+    )
+    def read_staging_file(name: str) -> Response:
+        found = staging.read_file(name)
+        if found is None:
+            raise HTTPException(status_code=404, detail="staging file not found")
+        entry, data = found
+        return Response(
+            content=data,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{_quote(name)}"',
+                "X-File-SHA256": entry.sha256,
+            },
+        )
+
+    @app.exception_handler(StagingError)
+    async def _staging_error(_request, exc: StagingError):
+        detail = str(exc)
+        body: dict = {"detail": detail}
+        if isinstance(exc, StagingConflict):
+            body["files"] = exc.files
+            body["conflicts"] = exc.files
+            if exc.files:
+                body["detail"] = f"{detail}: {', '.join(exc.files)}"
+        return JSONResponse(status_code=exc.status_code, content=body)
+
     @app.exception_handler(SubmissionError)
     async def _submission_error(_request, exc: SubmissionError):
         return JSONResponse(status_code=400, content={"detail": str(exc)})
@@ -284,6 +421,12 @@ def _safe_upload_name(name: Optional[str]) -> str:
     if not name:
         raise HTTPException(status_code=400, detail="every file needs a name")
     return name
+
+
+def _quote(name: str) -> str:
+    from urllib.parse import quote
+
+    return quote(name, safe="")
 
 
 async def _read_limited(
